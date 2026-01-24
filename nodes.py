@@ -1,20 +1,17 @@
 import torch
 import comfy.utils
 from comfy.model_management import throw_exception_if_processing_interrupted
+import gc
 
 
-class UniversalSmartVAEDecode:
+class TemporalVAEDecode:
     """
-    VRAM-safe VAE decoder for VIDEO LATENTS (5D).
+    Universal Smart VAE Decode (GPT v2)
 
-    Decodes video latents in temporal batches to avoid VRAM explosions.
-    Designed primarily for LTX-2 but compatible with other 5D VAE formats.
-
-    Latent input shape:
-        [B, C, F, H, W]
-
-    Output image shape:
-        [F, H, W, 3]
+    ✔ Sliding window with temporal overlap
+    ✔ Correct frame count (no drops)
+    ✔ VRAM-safe batching
+    ✔ Robust output normalization
     """
 
     @classmethod
@@ -23,16 +20,18 @@ class UniversalSmartVAEDecode:
             "required": {
                 "samples": ("LATENT",),
                 "vae": ("VAE",),
-                "frames_per_batch": (
-                    "INT",
-                    {
-                        "default": 4,
-                        "min": 1,
-                        "max": 128,
-                        "step": 1,
-                        "tooltip": "Number of frames decoded at once (temporal batching)."
-                    }
-                ),
+                "frames_per_batch": ("INT", {
+                    "default": 8,
+                    "min": 1,
+                    "max": 128,
+                    "step": 1
+                }),
+                "overlap": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 16,
+                    "step": 1
+                }),
             }
         }
 
@@ -41,25 +40,30 @@ class UniversalSmartVAEDecode:
     CATEGORY = "latent/video"
 
     # ------------------------------------------------------------
-    # Core decode
-    # ------------------------------------------------------------
 
-    def decode(self, samples, vae, frames_per_batch):
+    def decode(self, samples, vae, frames_per_batch, overlap):
         latents = samples["samples"]
 
-        if latents.dim() != 5:
-            raise ValueError(
-                f"UniversalSmartVAEDecode expects 5D video latents "
-                f"[B, C, F, H, W], got {latents.shape}"
-            )
+        # ---- Image path ----
+        if latents.dim() == 4:
+            with torch.no_grad():
+                img = vae.decode(latents)
+            return (self._normalize(img),)
 
-        # Latent shape
+        # ---- Video path ----
         B, C, F, H, W = latents.shape
 
-        # Defensive clamp
-        frames_per_batch = min(frames_per_batch, F)
+        # time scale (official if possible)
+        if hasattr(vae, "downscale_index_formula") and vae.downscale_index_formula:
+            time_scale = vae.downscale_index_formula[0]
+        else:
+            time_scale = 1  # safe fallback
 
-        decoded_chunks = []
+        overlap = min(overlap, frames_per_batch - 1)
+
+        output_chunks = []
+        h_ref = w_ref = None
+
         pbar = comfy.utils.ProgressBar(F)
 
         for start in range(0, F, frames_per_batch):
@@ -67,86 +71,93 @@ class UniversalSmartVAEDecode:
 
             end = min(start + frames_per_batch, F)
 
-            # Slice temporal chunk: [B, C, F_sub, H, W]
-            latent_chunk = latents[:, :, start:end, :, :]
+            ctx_start = max(0, start - overlap)
+            ctx_end = min(F, end + overlap)
+
+            latent_chunk = latents[:, :, ctx_start:ctx_end, :, :]
 
             with torch.no_grad():
-                decoded = vae.decode(latent_chunk)
+                decoded_raw = vae.decode(latent_chunk)
 
-            # Normalize to [F, H, W, 3]
-            decoded = self._normalize(decoded)
+            decoded = self._normalize(decoded_raw)
 
-            decoded_chunks.append(decoded)
+            # ---- trim temporal context ----
+            front_trim = (start - ctx_start) * time_scale
+
+            if end == F:
+                valid = decoded[front_trim:]
+            else:
+                core_len = (end - start) * time_scale
+                valid = decoded[front_trim: front_trim + core_len]
+
+            # ---- spatial alignment ----
+            if h_ref is None:
+                h_ref, w_ref = valid.shape[1:3]
+            else:
+                valid = self._center_crop(valid, h_ref, w_ref)
+
+            output_chunks.append(valid)
+
+            # cleanup
+            del latent_chunk, decoded_raw, decoded, valid
+            gc.collect()
+            torch.cuda.empty_cache()
+
             pbar.update(end - start)
 
-            # Aggressive cleanup (important for long videos)
-            del latent_chunk, decoded
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        final = torch.cat(output_chunks, dim=0)
+        print(f"✅ Final frames: {final.shape[0]}")
 
-        # Concatenate all frames along time axis
-        output = torch.cat(decoded_chunks, dim=0)
+        return (final,)
 
-        return (output,)
-
-    # ------------------------------------------------------------
-    # Output normalization
     # ------------------------------------------------------------
 
     def _normalize(self, tensor):
-        """
-        Normalize various VAE output layouts to:
-            [F, H, W, 3]
-
-        Supported formats:
-        - [B, F, H, W, C]  (LTX-2 common)
-        - [F, H, W, C]
-        - [B, C, H, W]
-        - [B, C, F, H, W]
-        """
-
-        # Case 1: [B, F, H, W, C]
-        if tensor.dim() == 5 and tensor.shape[-1] in (3, 4):
+        if isinstance(tensor, (list, tuple)):
             tensor = tensor[0]
 
-        # Case 2: [F, H, W, C]
-        elif tensor.dim() == 4 and tensor.shape[-1] in (3, 4):
-            pass
+        # [B, C, F, H, W]
+        if tensor.dim() == 5 and tensor.shape[1] in (3, 4):
+            tensor = tensor[0].permute(1, 2, 3, 0)
 
-        # Case 3: [B, C, H, W]
+        # [B, F, H, W, C]
+        elif tensor.dim() == 5 and tensor.shape[-1] in (3, 4):
+            tensor = tensor[0]
+
+        # [B, C, H, W]
         elif tensor.dim() == 4 and tensor.shape[1] in (3, 4):
             tensor = tensor.permute(0, 2, 3, 1)
 
-        # Case 4: [B, C, F, H, W]
-        elif tensor.dim() == 5 and tensor.shape[1] in (3, 4):
-            tensor = tensor[0].permute(1, 2, 3, 0)
-
+        # already [F, H, W, C]
+        elif tensor.dim() == 4:
+            pass
         else:
-            raise RuntimeError(
-                f"Unsupported VAE output shape {tensor.shape}. "
-                "Expected one of: "
-                "[B,F,H,W,C], [F,H,W,C], [B,C,H,W], [B,C,F,H,W]."
-            )
+            raise RuntimeError(f"Unsupported VAE output shape: {tensor.shape}")
 
-        # Clamp to valid image range
         tensor = torch.clamp(tensor, 0.0, 1.0)
-
-        # Ensure RGB
         if tensor.shape[-1] > 3:
             tensor = tensor[..., :3]
 
         return tensor.contiguous()
 
+    # ------------------------------------------------------------
 
-# ------------------------------------------------------------
-# Node registration
+    def _center_crop(self, tensor, h_ref, w_ref):
+        _, h, w, _ = tensor.shape
+        if h == h_ref and w == w_ref:
+            return tensor
+
+        y0 = max(0, (h - h_ref) // 2)
+        x0 = max(0, (w - w_ref) // 2)
+        return tensor[:, y0:y0 + h_ref, x0:x0 + w_ref, :]
+
+
 # ------------------------------------------------------------
 
 NODE_CLASS_MAPPINGS = {
-    "UniversalSmartVAEDecode": UniversalSmartVAEDecode
+    "TemporalVAEDecode": TemporalVAEDecode
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "UniversalSmartVAEDecode": "🎬 UniversalSmartVAEDecode (Video)"
+    "TemporalVAEDecode": "Temporal VAE Decode (No Frame Loss)"
 }
-
