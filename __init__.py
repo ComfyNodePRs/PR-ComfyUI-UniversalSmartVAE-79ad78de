@@ -1,4 +1,4 @@
-from .nodes import UniversalSmartVAEDecode
-NODE_CLASS_MAPPINGS = { "UniversalSmartVAEDecode": UniversalSmartVAEDecode }
-NODE_DISPLAY_NAME_MAPPINGS = { "UniversalSmartVAEDecode": "Universal Smart VAE Decode (Batched)" }
+from .nodes import TemporalVAEDecode
+NODE_CLASS_MAPPINGS = { "TemporalVAEDecode": TemporalVAEDecode }
+NODE_DISPLAY_NAME_MAPPINGS = { "TemporalVAEDecode": "TemporalVAEDecode" }
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
